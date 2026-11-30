@@ -19,6 +19,33 @@ import { buildDiffFile } from '@gigadrive/lupe-git';
 
 import { createOctokit, type LupeOctokit, type OctokitConfig } from './octokit';
 
+/**
+ * Intersect an incremental diff with the PR file list (pulls.listFiles).
+ * A base-branch merge is a fast-forward from the last reviewed head, so the
+ * compare includes every file from that merge; only paths that are actually
+ * in the PR (versus its base) may be reviewed. Renames match on the new path.
+ */
+export function intersectWithPrFiles(
+  incremental: readonly DiffFile[],
+  prFiles: readonly DiffFile[]
+): readonly DiffFile[] {
+  const prPaths = new Set(prFiles.map((f) => f.path));
+  return incremental.filter((f) => prPaths.has(f.path));
+}
+
+/**
+ * Drop inline comments whose path is not in the PR file list. Those findings
+ * stay summary-only (they are already in the sticky summary body), so a
+ * createReview with an out-of-PR path can never 422.
+ */
+export function filterCommentsToPrFiles(
+  comments: readonly AnchoredComment[],
+  prFiles: readonly DiffFile[]
+): readonly AnchoredComment[] {
+  const prPaths = new Set(prFiles.map((f) => f.path));
+  return comments.filter((c) => prPaths.has(c.anchor.path));
+}
+
 /** Map an anchored comment to a GitHub review-comment payload (line/side/start_line). */
 export function toReviewComment(c: AnchoredComment): {
   path: string;
@@ -174,27 +201,30 @@ async function findSticky(octokit: LupeOctokit, pr: PullRequestRef): Promise<{ i
   return sticky ? { id: sticky.id, body: sticky.body ?? '' } : undefined;
 }
 
+/** Paginated `pulls.listFiles` for a PR (the PR versus its base) as DiffFiles. */
+async function fetchPrFiles(octokit: LupeOctokit, pr: PullRequestRef): Promise<DiffFile[]> {
+  const files = await octokit.paginate(octokit.rest.pulls.listFiles, {
+    owner: pr.owner,
+    repo: pr.repo,
+    pull_number: pr.number,
+    per_page: 100,
+  });
+  return files.map((f) =>
+    buildDiffFile({
+      filename: f.filename,
+      previousFilename: f.previous_filename ?? undefined,
+      status: f.status,
+      patch: f.patch,
+    })
+  );
+}
+
 export function makeGitHubClient(config: OctokitConfig): GitHubClientService {
   const octokit = createOctokit(config);
 
   const listDiff = (pr: PullRequestRef): Effect.Effect<readonly DiffFile[], GitHubError> =>
     Effect.tryPromise({
-      try: async () => {
-        const files = await octokit.paginate(octokit.rest.pulls.listFiles, {
-          owner: pr.owner,
-          repo: pr.repo,
-          pull_number: pr.number,
-          per_page: 100,
-        });
-        return files.map((f) =>
-          buildDiffFile({
-            filename: f.filename,
-            previousFilename: f.previous_filename ?? undefined,
-            status: f.status,
-            patch: f.patch,
-          })
-        );
-      },
+      try: () => fetchPrFiles(octokit, pr),
       catch: toGitHubError,
     });
 
@@ -248,15 +278,23 @@ export function makeGitHubClient(config: OctokitConfig): GitHubClientService {
         }
 
         if (input.comments.length > 0) {
-          await octokit.rest.pulls.createReview({
-            owner: input.pr.owner,
-            repo: input.pr.repo,
-            pull_number: input.pr.number,
-            commit_id: input.headSha,
-            event: 'COMMENT',
-            body: `${INLINE_MARKER} left ${input.comments.length} inline comment(s). See the summary below.`,
-            comments: input.comments.map(toReviewComment),
-          });
+          // Never send a createReview inline comment whose path is not in the
+          // PR file list: GitHub rejects it with a 422 ("Path could not be
+          // resolved"). Filtered-out findings stay summary-only (they are
+          // already in the sticky summary body), so a 422 cannot recur.
+          const prFiles = await fetchPrFiles(octokit, input.pr);
+          const comments = filterCommentsToPrFiles(input.comments, prFiles);
+          if (comments.length > 0) {
+            await octokit.rest.pulls.createReview({
+              owner: input.pr.owner,
+              repo: input.pr.repo,
+              pull_number: input.pr.number,
+              commit_id: input.headSha,
+              event: 'COMMENT',
+              body: `${INLINE_MARKER} left ${comments.length} inline comment(s). See the summary below.`,
+              comments: comments.map(toReviewComment),
+            });
+          }
         }
 
         const sticky = await findSticky(octokit, input.pr);
