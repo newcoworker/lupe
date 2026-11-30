@@ -1,15 +1,26 @@
 import { describe, expect, test } from 'vitest';
 
-import type { AnchoredComment } from '@gigadrive/lupe-core';
+import type { AnchoredComment, DiffFile } from '@gigadrive/lupe-core';
 import { INLINE_MARKER, renderInlineComment, type Finding } from '@gigadrive/lupe-core';
+import { buildDiffFile } from '@gigadrive/lupe-git';
 
 import {
   compareToDiffFiles,
+  filterCommentsToPrFiles,
+  intersectWithPrFiles,
   paginateCompare,
   shouldResolveThread,
   toReviewComment,
   type CompareResult,
 } from './client';
+
+function diffFile(filename: string, previousFilename?: string): DiffFile {
+  return buildDiffFile({ filename, previousFilename, status: 'modified' });
+}
+
+function comment(path: string): AnchoredComment {
+  return { anchor: { path, line: 10, side: 'RIGHT' }, body: `finding on ${path}` };
+}
 
 function page(n: number, status = 'ahead'): CompareResult {
   // n files, each named f{i}.ts
@@ -134,5 +145,57 @@ describe('shouldResolveThread (scoped resolution)', () => {
   test('resolves lupe threads with no path marker (older comments) under a scope', () => {
     const legacy = `some finding text\n<sub>${INLINE_MARKER} · \`lupe/x/y\` · confidence 90%</sub>`;
     expect(shouldResolveThread(legacy, new Set(['a.ts']))).toBe(true);
+  });
+});
+
+describe('intersectWithPrFiles (merge-of-base incremental compare)', () => {
+  test('keeps only paths that are actually in the PR file list', () => {
+    const incremental = [diffFile('a.ts'), diffFile('b.ts'), diffFile('merged-from-main.ts')];
+    const prFiles = [diffFile('a.ts'), diffFile('b.ts')];
+    expect(intersectWithPrFiles(incremental, prFiles).map((f) => f.path)).toEqual(['a.ts', 'b.ts']);
+  });
+
+  test('returns empty when the incremental set has no overlap with the PR (merge of the base only)', () => {
+    const incremental = [diffFile('merged-from-main.ts'), diffFile('other-main-file.ts')];
+    const prFiles = [diffFile('a.ts')];
+    expect(intersectWithPrFiles(incremental, prFiles)).toEqual([]);
+  });
+
+  test('keeps the whole incremental set when it is a subset of the PR file list', () => {
+    const incremental = [diffFile('a.ts'), diffFile('b.ts')];
+    const prFiles = [diffFile('a.ts'), diffFile('b.ts'), diffFile('c.ts')];
+    expect(intersectWithPrFiles(incremental, prFiles).map((f) => f.path)).toEqual(['a.ts', 'b.ts']);
+  });
+
+  test('matches a renamed file on its new path', () => {
+    const incremental = [diffFile('new.ts', 'old.ts')];
+    const prFiles = [diffFile('new.ts', 'old.ts')];
+    expect(intersectWithPrFiles(incremental, prFiles).map((f) => f.path)).toEqual(['new.ts']);
+  });
+
+  test('keeps a deleted file that is in the PR file list', () => {
+    const incremental = [buildDiffFile({ filename: 'gone.ts', status: 'removed' })];
+    const prFiles = [buildDiffFile({ filename: 'gone.ts', status: 'removed' })];
+    expect(intersectWithPrFiles(incremental, prFiles).map((f) => f.path)).toEqual(['gone.ts']);
+  });
+});
+
+describe('filterCommentsToPrFiles (createReview must never 422 on a path)', () => {
+  test('drops comments whose path is not in the PR file list and keeps the rest', () => {
+    const comments = [comment('a.ts'), comment('merged-from-main.ts'), comment('b.ts')];
+    const prFiles = [diffFile('a.ts'), diffFile('b.ts')];
+    expect(filterCommentsToPrFiles(comments, prFiles).map((c) => c.anchor.path)).toEqual(['a.ts', 'b.ts']);
+  });
+
+  test('returns empty when no comment path is in the PR file list', () => {
+    const comments = [comment('merged-from-main.ts')];
+    const prFiles = [diffFile('a.ts')];
+    expect(filterCommentsToPrFiles(comments, prFiles)).toEqual([]);
+  });
+
+  test('keeps all comments when every path is in the PR file list', () => {
+    const comments = [comment('a.ts'), comment('b.ts')];
+    const prFiles = [diffFile('a.ts'), diffFile('b.ts')];
+    expect(filterCommentsToPrFiles(comments, prFiles)).toHaveLength(2);
   });
 });
