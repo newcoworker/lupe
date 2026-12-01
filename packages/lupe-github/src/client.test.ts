@@ -146,6 +146,13 @@ describe('shouldResolveThread (scoped resolution)', () => {
     const legacy = `some finding text\n<sub>${INLINE_MARKER} · \`lupe/x/y\` · confidence 90%</sub>`;
     expect(shouldResolveThread(legacy, new Set(['a.ts']))).toBe(true);
   });
+
+  test('with an empty scope, resolves nothing (a run that reviewed no files)', () => {
+    const reviewed = new Set<string>();
+    expect(shouldResolveThread(inlineBody('a.ts'), reviewed)).toBe(false);
+    const legacy = `some finding text\n<sub>${INLINE_MARKER} · \`lupe/x/y\` · confidence 90%</sub>`;
+    expect(shouldResolveThread(legacy, reviewed)).toBe(false);
+  });
 });
 
 describe('intersectWithPrFiles (merge-of-base incremental compare)', () => {
@@ -177,6 +184,27 @@ describe('intersectWithPrFiles (merge-of-base incremental compare)', () => {
     const incremental = [buildDiffFile({ filename: 'gone.ts', status: 'removed' })];
     const prFiles = [buildDiffFile({ filename: 'gone.ts', status: 'removed' })];
     expect(intersectWithPrFiles(incremental, prFiles).map((f) => f.path)).toEqual(['gone.ts']);
+  });
+
+  test('carries the PR file list patch, not the incremental compare patch', () => {
+    const incremental = [
+      buildDiffFile({
+        filename: 'a.ts',
+        status: 'modified',
+        patch: '@@ -1,3 +1,3 @@\n context\n-old main hunk\n+new main hunk\n context',
+      }),
+    ];
+    const prFiles = [
+      buildDiffFile({
+        filename: 'a.ts',
+        status: 'modified',
+        patch: '@@ -5,3 +5,3 @@\n context\n-old pr hunk\n+new pr hunk\n context',
+      }),
+    ];
+    const result = intersectWithPrFiles(incremental, prFiles);
+    expect(result).toHaveLength(1);
+    expect(result[0]).toBe(prFiles[0]);
+    expect(result[0]!.hunks).toEqual(prFiles[0]!.hunks);
   });
 });
 
