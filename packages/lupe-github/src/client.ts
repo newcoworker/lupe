@@ -24,13 +24,16 @@ import { createOctokit, type LupeOctokit, type OctokitConfig } from './octokit';
  * A base-branch merge is a fast-forward from the last reviewed head, so the
  * compare includes every file from that merge; only paths that are actually
  * in the PR (versus its base) may be reviewed. Renames match on the new path.
+ * The returned files are the PR file list entries, so review and anchoring
+ * use the PR-versus-base patch: the compare's patch still carries main's
+ * hunks from the merge, and anchoring to one of those lines would 422.
  */
 export function intersectWithPrFiles(
   incremental: readonly DiffFile[],
   prFiles: readonly DiffFile[]
 ): readonly DiffFile[] {
-  const prPaths = new Set(prFiles.map((f) => f.path));
-  return incremental.filter((f) => prPaths.has(f.path));
+  const incrementalPaths = new Set(incremental.map((f) => f.path));
+  return prFiles.filter((f) => incrementalPaths.has(f.path));
 }
 
 /**
@@ -158,10 +161,14 @@ interface ThreadsResponse {
  * be resolved on this run. With `reviewedPaths`, only threads on a reviewed file
  * are resolved; threads whose path can't be determined (older comments) resolve
  * as before. Without `reviewedPaths`, every lupe thread resolves (full-diff run).
+ * An empty `reviewedPaths` set means the run reviewed nothing, so nothing
+ * resolves — otherwise an empty-diff run would resolve standing inline threads
+ * whose findings are still listed in the summary.
  */
 export function shouldResolveThread(body: string, reviewedPaths?: ReadonlySet<string>): boolean {
   if (!body.includes(INLINE_MARKER)) return false;
   if (!reviewedPaths) return true;
+  if (reviewedPaths.size === 0) return false;
   const path = parseInlinePath(body);
   return path === undefined || reviewedPaths.has(path);
 }

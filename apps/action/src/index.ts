@@ -28,7 +28,7 @@ import {
 import { compressDiff, discoverCodingStandards, redactSecrets, RepoSourceLive } from '@gigadrive/lupe-git';
 import { anchorFindings, GitHubClientLive, intersectWithPrFiles } from '@gigadrive/lupe-github';
 
-const FAIL_NONE = 'none';
+import { blockingFindings, FAIL_ON_SEVERITY_NONE } from './fail-on-severity';
 
 function intInput(name: string): number | undefined {
   const raw = core.getInput(name);
@@ -158,7 +158,7 @@ const program = Effect.gen(function* () {
   } catch {
     estimateModelId = undefined;
   }
-  const failOn = (core.getInput('fail-on-severity') || FAIL_NONE).toLowerCase();
+  const failOn = (core.getInput('fail-on-severity') || FAIL_ON_SEVERITY_NONE).toLowerCase();
   const codingStandards = discoverCodingStandards({ rootDir: workspace, explicit: config.codingStandards });
 
   const repoLayer = RepoSourceLive({ rootDir: workspace });
@@ -211,6 +211,12 @@ const program = Effect.gen(function* () {
       core.info(
         `lupe: incremental diff is empty after intersecting with the PR file list; recorded ${headSha.slice(0, 7)} as reviewed.`
       );
+      // A merge of the base must not turn a blocking run green: the carried
+      // findings face the same fail-on-severity gate as the normal path.
+      const blocking = blockingFindings(carried, failOn);
+      if (blocking.length > 0) {
+        core.setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
+      }
       return;
     }
     const compressed = compressDiff(files, {
@@ -309,14 +315,9 @@ const program = Effect.gen(function* () {
       );
     }
 
-    if (failOn !== FAIL_NONE) {
-      const threshold = SEVERITY_RANK[failOn as Severity];
-      if (threshold !== undefined) {
-        const blocking = merged.filter((f) => SEVERITY_RANK[f.severity] <= threshold);
-        if (blocking.length > 0) {
-          core.setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
-        }
-      }
+    const blocking = blockingFindings(merged, failOn);
+    if (blocking.length > 0) {
+      core.setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
     }
   });
 

@@ -177764,10 +177764,13 @@ function createOctokit(config) {
 * A base-branch merge is a fast-forward from the last reviewed head, so the
 * compare includes every file from that merge; only paths that are actually
 * in the PR (versus its base) may be reviewed. Renames match on the new path.
+* The returned files are the PR file list entries, so review and anchoring
+* use the PR-versus-base patch: the compare's patch still carries main's
+* hunks from the merge, and anchoring to one of those lines would 422.
 */
 function intersectWithPrFiles(incremental, prFiles) {
-	const prPaths = new Set(prFiles.map((f) => f.path));
-	return incremental.filter((f) => prPaths.has(f.path));
+	const incrementalPaths = new Set(incremental.map((f) => f.path));
+	return prFiles.filter((f) => incrementalPaths.has(f.path));
 }
 /**
 * Drop inline comments whose path is not in the PR file list. Those findings
@@ -177854,10 +177857,14 @@ const RESOLVE_MUTATION = `mutation($id:ID!){ resolveReviewThread(input:{threadId
 * be resolved on this run. With `reviewedPaths`, only threads on a reviewed file
 * are resolved; threads whose path can't be determined (older comments) resolve
 * as before. Without `reviewedPaths`, every lupe thread resolves (full-diff run).
+* An empty `reviewedPaths` set means the run reviewed nothing, so nothing
+* resolves — otherwise an empty-diff run would resolve standing inline threads
+* whose findings are still listed in the summary.
 */
 function shouldResolveThread(body, reviewedPaths) {
 	if (!body.includes(INLINE_MARKER)) return false;
 	if (!reviewedPaths) return true;
+	if (reviewedPaths.size === 0) return false;
 	const path = parseInlinePath(body);
 	return path === void 0 || reviewedPaths.has(path);
 }
@@ -178045,6 +178052,24 @@ const lupe_github_dist_VERSION = "0.0.0";
 //#endregion
 
 
+;// CONCATENATED MODULE: ./src/fail-on-severity.ts
+
+/** The fail-on-severity input value that disables the gate. */
+const FAIL_ON_SEVERITY_NONE = 'none';
+/**
+ * Findings at or above the fail-on-severity bar. Returns an empty list when
+ * the gate is off ('none') or the value is not a known severity. Shared by
+ * the normal review path and the empty-intersection early return so a merge
+ * of the base branch cannot turn a blocking run green.
+ */
+function blockingFindings(findings, failOn) {
+    if (failOn === FAIL_ON_SEVERITY_NONE)
+        return [];
+    if (!(failOn in SEVERITY_RANK))
+        return [];
+    return findingsForInlineComment(findings, failOn);
+}
+
 ;// CONCATENATED MODULE: ./src/index.ts
 
 
@@ -178055,7 +178080,7 @@ const lupe_github_dist_VERSION = "0.0.0";
 
 
 
-const FAIL_NONE = 'none';
+
 function intInput(name) {
     const raw = getInput(name);
     if (!raw)
@@ -178178,7 +178203,7 @@ const program = Effect_gen(function* () {
     catch {
         estimateModelId = undefined;
     }
-    const failOn = (getInput('fail-on-severity') || FAIL_NONE).toLowerCase();
+    const failOn = (getInput('fail-on-severity') || FAIL_ON_SEVERITY_NONE).toLowerCase();
     const codingStandards = discoverCodingStandards({ rootDir: workspace, explicit: config.codingStandards });
     const repoLayer = RepoSourceLive({ rootDir: workspace });
     const aiLayer = AiSdkLive({ provider, models, baseURL, disableTools: untrusted }).pipe(Layer_provide(repoLayer));
@@ -178224,6 +178249,12 @@ const program = Effect_gen(function* () {
             });
             setOutput('findings', String(carried.length));
             info(`lupe: incremental diff is empty after intersecting with the PR file list; recorded ${headSha.slice(0, 7)} as reviewed.`);
+            // A merge of the base must not turn a blocking run green: the carried
+            // findings face the same fail-on-severity gate as the normal path.
+            const blocking = blockingFindings(carried, failOn);
+            if (blocking.length > 0) {
+                setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
+            }
             return;
         }
         const compressed = compressDiff(files, {
@@ -178307,14 +178338,9 @@ const program = Effect_gen(function* () {
             warning(`lupe: ${result.skippedForSize.length} changed file(s) NOT reviewed (size budget): ` +
                 `${result.skippedForSize.join(', ')}. Raise max-chunks, narrow the diff, or split the PR.`);
         }
-        if (failOn !== FAIL_NONE) {
-            const threshold = SEVERITY_RANK[failOn];
-            if (threshold !== undefined) {
-                const blocking = merged.filter((f) => SEVERITY_RANK[f.severity] <= threshold);
-                if (blocking.length > 0) {
-                    setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
-                }
-            }
+        const blocking = blockingFindings(merged, failOn);
+        if (blocking.length > 0) {
+            setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
         }
     });
     yield* run.pipe(Effect_provide(layer));
