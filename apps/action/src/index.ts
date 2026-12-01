@@ -26,9 +26,9 @@ import {
   type Severity,
 } from '@gigadrive/lupe-core';
 import { compressDiff, discoverCodingStandards, redactSecrets, RepoSourceLive } from '@gigadrive/lupe-git';
-import { anchorFindings, GitHubClientLive } from '@gigadrive/lupe-github';
+import { anchorFindings, GitHubClientLive, intersectWithPrFiles } from '@gigadrive/lupe-github';
 
-const FAIL_NONE = 'none';
+import { blockingFindings, FAIL_ON_SEVERITY_NONE } from './fail-on-severity';
 
 function intInput(name: string): number | undefined {
   const raw = core.getInput(name);
@@ -158,7 +158,7 @@ const program = Effect.gen(function* () {
   } catch {
     estimateModelId = undefined;
   }
-  const failOn = (core.getInput('fail-on-severity') || FAIL_NONE).toLowerCase();
+  const failOn = (core.getInput('fail-on-severity') || FAIL_ON_SEVERITY_NONE).toLowerCase();
   const codingStandards = discoverCodingStandards({ rootDir: workspace, explicit: config.codingStandards });
 
   const repoLayer = RepoSourceLive({ rootDir: workspace });
@@ -173,10 +173,52 @@ const program = Effect.gen(function* () {
     // Incremental: only review commits since the last reviewed SHA. Fall back to
     // the full diff on the first review or any non-fast-forward (rebase/force-push).
     const incremental = lastReviewedSha !== undefined && lastReviewedSha !== headSha;
-    const files = incremental
-      ? yield* gh.listDiffSince(prRef, lastReviewedSha, headSha).pipe(Effect.catchAll(() => gh.listDiff(prRef)))
-      : yield* gh.listDiff(prRef);
+    const compared = incremental
+      ? yield* gh.listDiffSince(prRef, lastReviewedSha, headSha).pipe(
+          Effect.map((diff) => ({ diff, fellBack: false as const })),
+          Effect.catchAll(() => Effect.succeed({ diff: null, fellBack: true as const }))
+        )
+      : null;
+    // A base-branch merge is a fast-forward from the last reviewed head, so the
+    // compare includes every file from that merge. Intersect with the PR file
+    // list (pulls.listFiles) so only paths actually in the PR (versus its base)
+    // are reviewed. The fallback already is the PR file list, so it needs no
+    // intersection.
+    const files =
+      compared && !compared.fellBack
+        ? intersectWithPrFiles(compared.diff, yield* gh.listDiff(prRef))
+        : yield* gh.listDiff(prRef);
     if (incremental) core.info(`lupe: incremental review since ${lastReviewedSha.slice(0, 7)}.`);
+    if (incremental && files.length === 0) {
+      // Merge of the base branch with no unique PR-file changes: nothing new to
+      // review, but record the head as reviewed so the next run does not redo
+      // this compare. Post a summary-only review (no inline comments), carrying
+      // forward the standing findings.
+      const carried = mergeIncrementalFindings(prior?.findings ?? [], [], new Set<string>());
+      const postedKeys = [...(prior?.postedKeys ?? [])];
+      const summaryBody = renderSummaryMarkdown(carried, {
+        state: buildReviewState({ headSha, findings: carried, postedKeys }),
+      });
+      yield* gh.postReview({
+        pr: prRef,
+        headSha,
+        comments: [],
+        summaryBody,
+        resolveStaleThreads: true,
+        reviewedPaths: [],
+      });
+      core.setOutput('findings', String(carried.length));
+      core.info(
+        `lupe: incremental diff is empty after intersecting with the PR file list; recorded ${headSha.slice(0, 7)} as reviewed.`
+      );
+      // A merge of the base must not turn a blocking run green: the carried
+      // findings face the same fail-on-severity gate as the normal path.
+      const blocking = blockingFindings(carried, failOn);
+      if (blocking.length > 0) {
+        core.setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
+      }
+      return;
+    }
     const compressed = compressDiff(files, {
       pathFilters: config.pathFilters,
       maxFilesReviewed: maxFiles,
@@ -273,14 +315,9 @@ const program = Effect.gen(function* () {
       );
     }
 
-    if (failOn !== FAIL_NONE) {
-      const threshold = SEVERITY_RANK[failOn as Severity];
-      if (threshold !== undefined) {
-        const blocking = merged.filter((f) => SEVERITY_RANK[f.severity] <= threshold);
-        if (blocking.length > 0) {
-          core.setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
-        }
-      }
+    const blocking = blockingFindings(merged, failOn);
+    if (blocking.length > 0) {
+      core.setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
     }
   });
 

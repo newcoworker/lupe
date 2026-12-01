@@ -177759,6 +177759,28 @@ function createOctokit(config) {
 }
 //#endregion
 //#region src/client.ts
+/**
+* Intersect an incremental diff with the PR file list (pulls.listFiles).
+* A base-branch merge is a fast-forward from the last reviewed head, so the
+* compare includes every file from that merge; only paths that are actually
+* in the PR (versus its base) may be reviewed. Renames match on the new path.
+* The returned files are the PR file list entries, so review and anchoring
+* use the PR-versus-base patch: the compare's patch still carries main's
+* hunks from the merge, and anchoring to one of those lines would 422.
+*/
+function intersectWithPrFiles(incremental, prFiles) {
+	const incrementalPaths = new Set(incremental.map((f) => f.path));
+	return prFiles.filter((f) => incrementalPaths.has(f.path));
+}
+/**
+* Drop inline comments whose path is not in the PR file list. Those findings
+* stay summary-only (they are already in the sticky summary body), so a
+* createReview with an out-of-PR path can never 422.
+*/
+function filterCommentsToPrFiles(comments, prFiles) {
+	const prPaths = new Set(prFiles.map((f) => f.path));
+	return comments.filter((c) => prPaths.has(c.anchor.path));
+}
 /** Map an anchored comment to a GitHub review-comment payload (line/side/start_line). */
 function toReviewComment(c) {
 	return {
@@ -177835,10 +177857,14 @@ const RESOLVE_MUTATION = `mutation($id:ID!){ resolveReviewThread(input:{threadId
 * be resolved on this run. With `reviewedPaths`, only threads on a reviewed file
 * are resolved; threads whose path can't be determined (older comments) resolve
 * as before. Without `reviewedPaths`, every lupe thread resolves (full-diff run).
+* An empty `reviewedPaths` set means the run reviewed nothing, so nothing
+* resolves — otherwise an empty-diff run would resolve standing inline threads
+* whose findings are still listed in the summary.
 */
 function shouldResolveThread(body, reviewedPaths) {
 	if (!body.includes(INLINE_MARKER)) return false;
 	if (!reviewedPaths) return true;
+	if (reviewedPaths.size === 0) return false;
 	const path = parseInlinePath(body);
 	return path === void 0 || reviewedPaths.has(path);
 }
@@ -177872,22 +177898,24 @@ async function findSticky(octokit, pr) {
 		body: sticky.body ?? ""
 	} : void 0;
 }
+/** Paginated `pulls.listFiles` for a PR (the PR versus its base) as DiffFiles. */
+async function fetchPrFiles(octokit, pr) {
+	return (await octokit.paginate(octokit.rest.pulls.listFiles, {
+		owner: pr.owner,
+		repo: pr.repo,
+		pull_number: pr.number,
+		per_page: 100
+	})).map((f) => buildDiffFile({
+		filename: f.filename,
+		previousFilename: f.previous_filename ?? void 0,
+		status: f.status,
+		patch: f.patch
+	}));
+}
 function makeGitHubClient(config) {
 	const octokit = createOctokit(config);
 	const listDiff = (pr) => Effect_tryPromise({
-		try: async () => {
-			return (await octokit.paginate(octokit.rest.pulls.listFiles, {
-				owner: pr.owner,
-				repo: pr.repo,
-				pull_number: pr.number,
-				per_page: 100
-			})).map((f) => buildDiffFile({
-				filename: f.filename,
-				previousFilename: f.previous_filename ?? void 0,
-				status: f.status,
-				patch: f.patch
-			}));
-		},
+		try: () => fetchPrFiles(octokit, pr),
 		catch: toGitHubError
 	});
 	const listDiffSince = (pr, baseSha, headSha) => Effect_tryPromise({
@@ -177922,15 +177950,19 @@ function makeGitHubClient(config) {
 				const scope = input.reviewedPaths ? new Set(input.reviewedPaths) : void 0;
 				await resolveLupeThreads(octokit, input.pr, scope).catch(() => void 0);
 			}
-			if (input.comments.length > 0) await octokit.rest.pulls.createReview({
-				owner: input.pr.owner,
-				repo: input.pr.repo,
-				pull_number: input.pr.number,
-				commit_id: input.headSha,
-				event: "COMMENT",
-				body: `${INLINE_MARKER} left ${input.comments.length} inline comment(s). See the summary below.`,
-				comments: input.comments.map(toReviewComment)
-			});
+			if (input.comments.length > 0) {
+				const prFiles = await fetchPrFiles(octokit, input.pr);
+				const comments = filterCommentsToPrFiles(input.comments, prFiles);
+				if (comments.length > 0) await octokit.rest.pulls.createReview({
+					owner: input.pr.owner,
+					repo: input.pr.repo,
+					pull_number: input.pr.number,
+					commit_id: input.headSha,
+					event: "COMMENT",
+					body: `${INLINE_MARKER} left ${comments.length} inline comment(s). See the summary below.`,
+					comments: comments.map(toReviewComment)
+				});
+			}
 			const sticky = await findSticky(octokit, input.pr);
 			if (sticky) await octokit.rest.issues.updateComment({
 				owner: input.pr.owner,
@@ -178020,6 +178052,24 @@ const lupe_github_dist_VERSION = "0.0.0";
 //#endregion
 
 
+;// CONCATENATED MODULE: ./src/fail-on-severity.ts
+
+/** The fail-on-severity input value that disables the gate. */
+const FAIL_ON_SEVERITY_NONE = 'none';
+/**
+ * Findings at or above the fail-on-severity bar. Returns an empty list when
+ * the gate is off ('none') or the value is not a known severity. Shared by
+ * the normal review path and the empty-intersection early return so a merge
+ * of the base branch cannot turn a blocking run green.
+ */
+function blockingFindings(findings, failOn) {
+    if (failOn === FAIL_ON_SEVERITY_NONE)
+        return [];
+    if (!(failOn in SEVERITY_RANK))
+        return [];
+    return findingsForInlineComment(findings, failOn);
+}
+
 ;// CONCATENATED MODULE: ./src/index.ts
 
 
@@ -178030,7 +178080,7 @@ const lupe_github_dist_VERSION = "0.0.0";
 
 
 
-const FAIL_NONE = 'none';
+
 function intInput(name) {
     const raw = getInput(name);
     if (!raw)
@@ -178153,7 +178203,7 @@ const program = Effect_gen(function* () {
     catch {
         estimateModelId = undefined;
     }
-    const failOn = (getInput('fail-on-severity') || FAIL_NONE).toLowerCase();
+    const failOn = (getInput('fail-on-severity') || FAIL_ON_SEVERITY_NONE).toLowerCase();
     const codingStandards = discoverCodingStandards({ rootDir: workspace, explicit: config.codingStandards });
     const repoLayer = RepoSourceLive({ rootDir: workspace });
     const aiLayer = AiSdkLive({ provider, models, baseURL, disableTools: untrusted }).pipe(Layer_provide(repoLayer));
@@ -178166,11 +178216,47 @@ const program = Effect_gen(function* () {
         // Incremental: only review commits since the last reviewed SHA. Fall back to
         // the full diff on the first review or any non-fast-forward (rebase/force-push).
         const incremental = lastReviewedSha !== undefined && lastReviewedSha !== headSha;
-        const files = incremental
-            ? yield* gh.listDiffSince(prRef, lastReviewedSha, headSha).pipe(Effect_catchAll(() => gh.listDiff(prRef)))
+        const compared = incremental
+            ? yield* gh.listDiffSince(prRef, lastReviewedSha, headSha).pipe(Effect_map((diff) => ({ diff, fellBack: false })), Effect_catchAll(() => Effect_succeed({ diff: null, fellBack: true })))
+            : null;
+        // A base-branch merge is a fast-forward from the last reviewed head, so the
+        // compare includes every file from that merge. Intersect with the PR file
+        // list (pulls.listFiles) so only paths actually in the PR (versus its base)
+        // are reviewed. The fallback already is the PR file list, so it needs no
+        // intersection.
+        const files = compared && !compared.fellBack
+            ? intersectWithPrFiles(compared.diff, yield* gh.listDiff(prRef))
             : yield* gh.listDiff(prRef);
         if (incremental)
             info(`lupe: incremental review since ${lastReviewedSha.slice(0, 7)}.`);
+        if (incremental && files.length === 0) {
+            // Merge of the base branch with no unique PR-file changes: nothing new to
+            // review, but record the head as reviewed so the next run does not redo
+            // this compare. Post a summary-only review (no inline comments), carrying
+            // forward the standing findings.
+            const carried = mergeIncrementalFindings(prior?.findings ?? [], [], new Set());
+            const postedKeys = [...(prior?.postedKeys ?? [])];
+            const summaryBody = renderSummaryMarkdown(carried, {
+                state: buildReviewState({ headSha, findings: carried, postedKeys }),
+            });
+            yield* gh.postReview({
+                pr: prRef,
+                headSha,
+                comments: [],
+                summaryBody,
+                resolveStaleThreads: true,
+                reviewedPaths: [],
+            });
+            setOutput('findings', String(carried.length));
+            info(`lupe: incremental diff is empty after intersecting with the PR file list; recorded ${headSha.slice(0, 7)} as reviewed.`);
+            // A merge of the base must not turn a blocking run green: the carried
+            // findings face the same fail-on-severity gate as the normal path.
+            const blocking = blockingFindings(carried, failOn);
+            if (blocking.length > 0) {
+                setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
+            }
+            return;
+        }
         const compressed = compressDiff(files, {
             pathFilters: config.pathFilters,
             maxFilesReviewed: maxFiles,
@@ -178252,14 +178338,9 @@ const program = Effect_gen(function* () {
             warning(`lupe: ${result.skippedForSize.length} changed file(s) NOT reviewed (size budget): ` +
                 `${result.skippedForSize.join(', ')}. Raise max-chunks, narrow the diff, or split the PR.`);
         }
-        if (failOn !== FAIL_NONE) {
-            const threshold = SEVERITY_RANK[failOn];
-            if (threshold !== undefined) {
-                const blocking = merged.filter((f) => SEVERITY_RANK[f.severity] <= threshold);
-                if (blocking.length > 0) {
-                    setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
-                }
-            }
+        const blocking = blockingFindings(merged, failOn);
+        if (blocking.length > 0) {
+            setFailed(`lupe: ${blocking.length} finding(s) at or above severity "${failOn}".`);
         }
     });
     yield* run.pipe(Effect_provide(layer));
