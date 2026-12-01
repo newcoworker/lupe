@@ -28,6 +28,7 @@ import {
 import { compressDiff, discoverCodingStandards, redactSecrets, RepoSourceLive } from '@gigadrive/lupe-git';
 import { anchorFindings, GitHubClientLive, intersectWithPrFiles } from '@gigadrive/lupe-github';
 
+import { formatDiffSelectionLog, type DiffSelection } from './diff-selection';
 import { blockingFindings, FAIL_ON_SEVERITY_NONE } from './fail-on-severity';
 
 function intInput(name: string): number | undefined {
@@ -176,7 +177,7 @@ const program = Effect.gen(function* () {
     const compared = incremental
       ? yield* gh.listDiffSince(prRef, lastReviewedSha, headSha).pipe(
           Effect.map((diff) => ({ diff, fellBack: false as const })),
-          Effect.catchAll(() => Effect.succeed({ diff: null, fellBack: true as const }))
+          Effect.catchAll((error) => Effect.succeed({ diff: null, fellBack: true as const, reason: error.message }))
         )
       : null;
     // A base-branch merge is a fast-forward from the last reviewed head, so the
@@ -184,11 +185,22 @@ const program = Effect.gen(function* () {
     // list (pulls.listFiles) so only paths actually in the PR (versus its base)
     // are reviewed. The fallback already is the PR file list, so it needs no
     // intersection.
-    const files =
-      compared && !compared.fellBack
-        ? intersectWithPrFiles(compared.diff, yield* gh.listDiff(prRef))
-        : yield* gh.listDiff(prRef);
-    if (incremental) core.info(`lupe: incremental review since ${lastReviewedSha.slice(0, 7)}.`);
+    const prFiles = yield* gh.listDiff(prRef);
+    const files = compared && !compared.fellBack ? intersectWithPrFiles(compared.diff, prFiles) : prFiles;
+    // The log names the diff actually reviewed: "incremental review since X"
+    // only when the incremental diff was really used, otherwise the fallback
+    // reason (a non-fast-forward compare status, or the 300-file compare limit).
+    // The count is the intersected list: the files actually reviewed.
+    const selection: DiffSelection =
+      incremental && compared && !compared.fellBack
+        ? { kind: 'incremental', sinceSha: lastReviewedSha, fileCount: files.length }
+        : {
+            kind: 'full',
+            reason: compared && compared.fellBack ? compared.reason : undefined,
+            fileCount: files.length,
+          };
+    const selectionLog = formatDiffSelectionLog(selection);
+    if (selectionLog !== undefined) core.info(selectionLog);
     if (incremental && files.length === 0) {
       // Merge of the base branch with no unique PR-file changes: nothing new to
       // review, but record the head as reviewed so the next run does not redo

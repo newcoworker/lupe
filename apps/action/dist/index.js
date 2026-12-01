@@ -177886,17 +177886,26 @@ async function resolveLupeThreads(octokit, pr, reviewedPaths) {
 		cursor = threads.pageInfo.endCursor;
 	}
 }
-async function findSticky(octokit, pr) {
-	const sticky = (await octokit.paginate(octokit.rest.issues.listComments, {
-		owner: pr.owner,
-		repo: pr.repo,
-		issue_number: pr.number,
-		per_page: 100
-	})).find((c) => (c.body ?? "").includes(SUMMARY_MARKER));
+/**
+* Pick lupe's sticky summary from the PR comments: the earliest comment carrying
+* the summary marker from the workflow's bot account (github-actions[bot], user
+* type Bot). Comments from any other author are ignored, so a hand-typed comment
+* carrying the marker can never supply lupe's review state.
+*/
+function selectBotSticky(comments) {
+	const sticky = comments.find((c) => (c.body ?? "").includes(SUMMARY_MARKER) && c.user?.login === "github-actions[bot]" && c.user?.type === "Bot");
 	return sticky ? {
 		id: sticky.id,
 		body: sticky.body ?? ""
 	} : void 0;
+}
+async function findSticky(octokit, pr) {
+	return selectBotSticky(await octokit.paginate(octokit.rest.issues.listComments, {
+		owner: pr.owner,
+		repo: pr.repo,
+		issue_number: pr.number,
+		per_page: 100
+	}));
 }
 /** Paginated `pulls.listFiles` for a PR (the PR versus its base) as DiffFiles. */
 async function fetchPrFiles(octokit, pr) {
@@ -178052,6 +178061,23 @@ const lupe_github_dist_VERSION = "0.0.0";
 //#endregion
 
 
+;// CONCATENATED MODULE: ./src/diff-selection.ts
+/**
+ * Log line describing which diff was reviewed. The "incremental review since"
+ * line is produced only when the incremental diff was really used; a fallback
+ * to the full diff names its reason (a non-fast-forward compare status, or the
+ * 300-file compare limit) instead. Returns undefined for a first review, which
+ * stays silent as before.
+ */
+function formatDiffSelectionLog(selection) {
+    if (selection.kind === 'incremental') {
+        return `lupe: incremental review since ${selection.sinceSha.slice(0, 7)} (${selection.fileCount} files).`;
+    }
+    return selection.reason === undefined
+        ? undefined
+        : `lupe: full diff review (${selection.fileCount} files): ${selection.reason}.`;
+}
+
 ;// CONCATENATED MODULE: ./src/fail-on-severity.ts
 
 /** The fail-on-severity input value that disables the gate. */
@@ -178071,6 +178097,7 @@ function blockingFindings(findings, failOn) {
 }
 
 ;// CONCATENATED MODULE: ./src/index.ts
+
 
 
 
@@ -178217,18 +178244,29 @@ const program = Effect_gen(function* () {
         // the full diff on the first review or any non-fast-forward (rebase/force-push).
         const incremental = lastReviewedSha !== undefined && lastReviewedSha !== headSha;
         const compared = incremental
-            ? yield* gh.listDiffSince(prRef, lastReviewedSha, headSha).pipe(Effect_map((diff) => ({ diff, fellBack: false })), Effect_catchAll(() => Effect_succeed({ diff: null, fellBack: true })))
+            ? yield* gh.listDiffSince(prRef, lastReviewedSha, headSha).pipe(Effect_map((diff) => ({ diff, fellBack: false })), Effect_catchAll((error) => Effect_succeed({ diff: null, fellBack: true, reason: error.message })))
             : null;
         // A base-branch merge is a fast-forward from the last reviewed head, so the
         // compare includes every file from that merge. Intersect with the PR file
         // list (pulls.listFiles) so only paths actually in the PR (versus its base)
         // are reviewed. The fallback already is the PR file list, so it needs no
         // intersection.
-        const files = compared && !compared.fellBack
-            ? intersectWithPrFiles(compared.diff, yield* gh.listDiff(prRef))
-            : yield* gh.listDiff(prRef);
-        if (incremental)
-            info(`lupe: incremental review since ${lastReviewedSha.slice(0, 7)}.`);
+        const prFiles = yield* gh.listDiff(prRef);
+        const files = compared && !compared.fellBack ? intersectWithPrFiles(compared.diff, prFiles) : prFiles;
+        // The log names the diff actually reviewed: "incremental review since X"
+        // only when the incremental diff was really used, otherwise the fallback
+        // reason (a non-fast-forward compare status, or the 300-file compare limit).
+        // The count is the intersected list: the files actually reviewed.
+        const selection = incremental && compared && !compared.fellBack
+            ? { kind: 'incremental', sinceSha: lastReviewedSha, fileCount: files.length }
+            : {
+                kind: 'full',
+                reason: compared && compared.fellBack ? compared.reason : undefined,
+                fileCount: files.length,
+            };
+        const selectionLog = formatDiffSelectionLog(selection);
+        if (selectionLog !== undefined)
+            info(selectionLog);
         if (incremental && files.length === 0) {
             // Merge of the base branch with no unique PR-file changes: nothing new to
             // review, but record the head as reviewed so the next run does not redo
