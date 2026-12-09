@@ -74,6 +74,7 @@ catalogs:
       version: 4.4.3
 
 overrides:
+  ws@>=8 <9: 8.23.0
   undici@>=6 <7: 6.29.1
   undici@>=7 <8: 7.30.1
   '@ai-sdk/provider-utils@>=4 <5': 4.0.67
@@ -4451,8 +4452,8 @@ packages:
     engines: {node: '>=8'}
     hasBin: true
 
-  ws@8.21.0:
-    resolution: {integrity: sha512-Vsp28b7DRcimFQvrqu2Wek3z1iYxDCWqHYB8Qsnk/S4RfaCQzPGPyBNuVjJV3cd6UiKtUtp6sNM77gWvzcCH+g==}
+  ws@8.23.0:
+    resolution: {integrity: sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -4823,7 +4824,7 @@ snapshots:
       '@parcel/watcher': 2.5.6
       effect: 3.22.1
       multipasta: 0.2.7
-      ws: 8.21.0
+      ws: 8.23.0
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -4838,7 +4839,7 @@ snapshots:
       effect: 3.22.1
       mime: 3.0.0
       undici: 7.30.1
-      ws: 8.21.0
+      ws: 8.23.0
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -8506,7 +8507,7 @@ snapshots:
       siginfo: 2.0.0
       stackback: 0.0.2
 
-  ws@8.21.0: {}
+  ws@8.23.0: {}
 
   yaml@2.9.0: {}
 
