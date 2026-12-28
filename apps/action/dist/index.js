@@ -173045,11 +173045,17 @@ const SEVERITY_EMOJI = {
 function severityBadge(severity) {
 	return `${SEVERITY_EMOJI[severity]} **${severity}**`;
 }
+/** Strip trailing LF characters only — same as `code.replace(/\n+$/, '')`, without regex backtracking. */
+function stripTrailingNewlines(code) {
+	let end = code.length;
+	while (end > 0 && code.charCodeAt(end - 1) === 10) end--;
+	return end === code.length ? code : code.slice(0, end);
+}
 /** Build a GitHub ```suggestion block. */
 function suggestionBlock(code) {
 	return [
 		"```suggestion",
-		code.replace(/\n+$/, ""),
+		stripTrailingNewlines(code),
 		"```"
 	].join("\n");
 }
@@ -173069,11 +173075,33 @@ function renderInlineComment(finding) {
 	lines.push(`<!-- lupe:path=${finding.path} -->`);
 	return lines.join("\n");
 }
-const INLINE_PATH_MARKER = /<!-- lupe:path=(.*?) -->/;
-/** Extract the file path embedded in a lupe inline comment body (see {@link renderInlineComment}). */
+const INLINE_PATH_PREFIX = "<!-- lupe:path=";
+const INLINE_PATH_SUFFIX = " -->";
+/** JS `.` does not match these; a captured inline path cannot cross them. */
+function isJsLineTerminator(code) {
+	return code === 10 || code === 13 || code === 8232 || code === 8233;
+}
+function indexOfLineTerminator(text, from) {
+	for (let i = from; i < text.length; i++) if (isJsLineTerminator(text.charCodeAt(i))) return i;
+	return -1;
+}
+/**
+* Extract the file path embedded in a lupe inline comment body (see {@link renderInlineComment}).
+* Linear scan equivalent to `/<!-- lupe:path=(.*?) -->/`: first prefix, first closing ` -->`,
+* and the capture cannot include line terminators. Returns `undefined` when there is no match.
+*/
 function parseInlinePath(body) {
-	const m = INLINE_PATH_MARKER.exec(body);
-	return m ? m[1] : void 0;
+	let from = 0;
+	while (from < body.length) {
+		const start = body.indexOf(INLINE_PATH_PREFIX, from);
+		if (start === -1) return void 0;
+		const pathStart = start + 15;
+		const lineEnd = indexOfLineTerminator(body, pathStart);
+		const closer = body.indexOf(INLINE_PATH_SUFFIX, pathStart);
+		if (closer !== -1 && (lineEnd === -1 || closer + 4 <= lineEnd)) return body.slice(pathStart, closer);
+		if (lineEnd === -1) return void 0;
+		from = lineEnd + 1;
+	}
 }
 function countBySeverity(findings) {
 	const counts = {
@@ -176915,6 +176943,34 @@ function stripPrefix(p) {
 	if (p.startsWith("a/") || p.startsWith("b/")) return p.slice(2);
 	return p;
 }
+const DIFF_GIT_PREFIX = "diff --git a/";
+const DIFF_GIT_SEP = " b/";
+/** JS `.` / `$` (no `m`) reject these, so a header containing them does not match. */
+function hasJsLineTerminator(text) {
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		if (c === 10 || c === 13 || c === 8232 || c === 8233) return true;
+	}
+	return false;
+}
+/**
+* Linear equivalent of `/^diff --git a\/(.+) b\/(.+)$/`.
+* Greedy: split on the last ` b/` that leaves both sides non-empty. Anchored to the whole line.
+*/
+function parseDiffGitHeader(line) {
+	if (!line.startsWith(DIFF_GIT_PREFIX) || hasJsLineTerminator(line)) return void 0;
+	const rest = line.slice(13);
+	let sep = rest.lastIndexOf(DIFF_GIT_SEP);
+	if (sep > 0 && sep + 3 === rest.length) sep = rest.lastIndexOf(DIFF_GIT_SEP, sep - 1);
+	if (sep <= 0) return void 0;
+	const oldPath = rest.slice(0, sep);
+	const newPath = rest.slice(sep + 3);
+	if (oldPath.length === 0 || newPath.length === 0) return void 0;
+	return {
+		oldPath,
+		newPath
+	};
+}
 /** Parse a full, possibly multi-file unified diff (`git diff` output). */
 function parseUnifiedDiff(diffText) {
 	const files = [];
@@ -176949,10 +177005,10 @@ function parseUnifiedDiff(diffText) {
 			else status = "deleted";
 		} else if (line.startsWith("Binary files") || line.startsWith("GIT binary patch")) binary = true;
 		if (!oldPath || !newPath) {
-			const header = /^diff --git a\/(.+) b\/(.+)$/.exec(section[0] ?? "");
+			const header = parseDiffGitHeader(section[0] ?? "");
 			if (header) {
-				oldPath = oldPath ?? header[1];
-				newPath = newPath ?? header[2];
+				oldPath = oldPath ?? header.oldPath;
+				newPath = newPath ?? header.newPath;
 			}
 		}
 		const path = status === "deleted" ? oldPath ?? newPath ?? "" : newPath ?? oldPath ?? "";

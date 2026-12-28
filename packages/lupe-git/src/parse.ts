@@ -109,6 +109,37 @@ function stripPrefix(p: string): string {
   return p;
 }
 
+const DIFF_GIT_PREFIX = 'diff --git a/';
+const DIFF_GIT_SEP = ' b/';
+
+/** JS `.` / `$` (no `m`) reject these, so a header containing them does not match. */
+function hasJsLineTerminator(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) return true;
+  }
+  return false;
+}
+
+/**
+ * Linear equivalent of `/^diff --git a\/(.+) b\/(.+)$/`.
+ * Greedy: split on the last ` b/` that leaves both sides non-empty. Anchored to the whole line.
+ */
+function parseDiffGitHeader(line: string): { oldPath: string; newPath: string } | undefined {
+  if (!line.startsWith(DIFF_GIT_PREFIX) || hasJsLineTerminator(line)) return undefined;
+  const rest = line.slice(DIFF_GIT_PREFIX.length);
+  let sep = rest.lastIndexOf(DIFF_GIT_SEP);
+  // `(.+)` cannot be empty: skip a trailing ` b/` and use the previous separator, if any.
+  if (sep > 0 && sep + DIFF_GIT_SEP.length === rest.length) {
+    sep = rest.lastIndexOf(DIFF_GIT_SEP, sep - 1);
+  }
+  if (sep <= 0) return undefined;
+  const oldPath = rest.slice(0, sep);
+  const newPath = rest.slice(sep + DIFF_GIT_SEP.length);
+  if (oldPath.length === 0 || newPath.length === 0) return undefined;
+  return { oldPath, newPath };
+}
+
 /** Parse a full, possibly multi-file unified diff (`git diff` output). */
 export function parseUnifiedDiff(diffText: string): DiffFile[] {
   const files: DiffFile[] = [];
@@ -157,10 +188,10 @@ export function parseUnifiedDiff(diffText: string): DiffFile[] {
 
     // Fall back to the `diff --git a/x b/y` header for paths when needed.
     if (!oldPath || !newPath) {
-      const header = /^diff --git a\/(.+) b\/(.+)$/.exec(section[0] ?? '');
+      const header = parseDiffGitHeader(section[0] ?? '');
       if (header) {
-        oldPath = oldPath ?? header[1];
-        newPath = newPath ?? header[2];
+        oldPath = oldPath ?? header.oldPath;
+        newPath = newPath ?? header.newPath;
       }
     }
 
