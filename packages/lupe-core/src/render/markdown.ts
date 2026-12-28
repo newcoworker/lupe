@@ -113,9 +113,16 @@ export function severityBadge(severity: Severity): string {
   return `${SEVERITY_EMOJI[severity]} **${severity}**`;
 }
 
+/** Strip trailing LF characters only — same as `code.replace(/\n+$/, '')`, without regex backtracking. */
+function stripTrailingNewlines(code: string): string {
+  let end = code.length;
+  while (end > 0 && code.charCodeAt(end - 1) === 0x0a) end--;
+  return end === code.length ? code : code.slice(0, end);
+}
+
 /** Build a GitHub ```suggestion block. */
 export function suggestionBlock(code: string): string {
-  const body = code.replace(/\n+$/, '');
+  const body = stripTrailingNewlines(code);
   return ['```suggestion', body, '```'].join('\n');
 }
 
@@ -137,12 +144,42 @@ export function renderInlineComment(finding: Finding): string {
   return lines.join('\n');
 }
 
-const INLINE_PATH_MARKER = /<!-- lupe:path=(.*?) -->/;
+const INLINE_PATH_PREFIX = '<!-- lupe:path=';
+const INLINE_PATH_SUFFIX = ' -->';
 
-/** Extract the file path embedded in a lupe inline comment body (see {@link renderInlineComment}). */
+/** JS `.` does not match these; a captured inline path cannot cross them. */
+function isJsLineTerminator(code: number): boolean {
+  return code === 0x0a || code === 0x0d || code === 0x2028 || code === 0x2029;
+}
+
+function indexOfLineTerminator(text: string, from: number): number {
+  for (let i = from; i < text.length; i++) {
+    if (isJsLineTerminator(text.charCodeAt(i))) return i;
+  }
+  return -1;
+}
+
+/**
+ * Extract the file path embedded in a lupe inline comment body (see {@link renderInlineComment}).
+ * Linear scan equivalent to `/<!-- lupe:path=(.*?) -->/`: first prefix, first closing ` -->`,
+ * and the capture cannot include line terminators. Returns `undefined` when there is no match.
+ */
 export function parseInlinePath(body: string): string | undefined {
-  const m = INLINE_PATH_MARKER.exec(body);
-  return m ? m[1] : undefined;
+  let from = 0;
+  while (from < body.length) {
+    const start = body.indexOf(INLINE_PATH_PREFIX, from);
+    if (start === -1) return undefined;
+    const pathStart = start + INLINE_PATH_PREFIX.length;
+    const lineEnd = indexOfLineTerminator(body, pathStart);
+    const closer = body.indexOf(INLINE_PATH_SUFFIX, pathStart);
+    if (closer !== -1 && (lineEnd === -1 || closer + INLINE_PATH_SUFFIX.length <= lineEnd)) {
+      return body.slice(pathStart, closer);
+    }
+    // Same-line prefixes cannot succeed if this one found no closer before the terminator/end.
+    if (lineEnd === -1) return undefined;
+    from = lineEnd + 1;
+  }
+  return undefined;
 }
 
 function countBySeverity(findings: readonly Finding[]): Record<Severity, number> {

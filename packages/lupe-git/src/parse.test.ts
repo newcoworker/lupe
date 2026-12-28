@@ -90,6 +90,33 @@ describe('parseUnifiedDiff', () => {
     expect(files).toHaveLength(2);
     expect(files.map((f) => f.path)).toEqual(['src/math.ts', 'src/new.ts']);
   });
+
+  test('falls back to the diff --git header when ---/+++ lines are absent', () => {
+    const [file] = parseUnifiedDiff('diff --git a/src/only-header.ts b/src/only-header.ts\n');
+    expect(file!.path).toBe('src/only-header.ts');
+  });
+
+  test('header fallback splits on the last " b/" separator', () => {
+    const [file] = parseUnifiedDiff('diff --git a/foo b/bar b/baz\n');
+    expect(file!.oldPath).toBe('foo b/bar');
+    expect(file!.path).toBe('baz');
+  });
+
+  test('header fallback keeps quoted or unusual paths unmatched, as the regex did', () => {
+    const [quoted] = parseUnifiedDiff('diff --git "a/foo bar.ts" "b/foo bar.ts"\n');
+    expect(quoted!.path).toBe('');
+    const [emptySide] = parseUnifiedDiff('diff --git a/foo b/\n');
+    expect(emptySide!.path).toBe('');
+  });
+
+  test('header fallback handles repeated "a b/a" segments without catastrophic backtracking', () => {
+    const rest = `a b/${'a b/a'.repeat(20_000)}`;
+    const header = `diff --git a/${rest}`;
+    const [file] = parseUnifiedDiff(`${header}\n`);
+    const sep = rest.lastIndexOf(' b/');
+    expect(file!.oldPath).toBe(rest.slice(0, sep));
+    expect(file!.path).toBe(rest.slice(sep + ' b/'.length));
+  });
 });
 
 describe('buildDiffFile (GitHub patch)', () => {
